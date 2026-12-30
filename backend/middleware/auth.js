@@ -1,44 +1,55 @@
 import jwt from 'jsonwebtoken';
+import { User, OrganizationMember } from '../models/index.js';
+import { AppError } from './errorHandler.js';
 
-// Sanitize token to prevent header injection
-const sanitizeToken = (token) => {
-  if (typeof token !== 'string') return null;
-  return token.replace(/[^a-zA-Z0-9._-]/g, '');
+export const cookieOptions = {
+  httpOnly: true,
+  secure: process.env.NODE_ENV === 'production',
+  sameSite: 'lax',
+  path: '/',
 };
+const cookieName = 'pinit_session';
 
-export const verifyToken = (req, res, next) => {
-  const authHeader = req.headers.authorization;
-  
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return res.status(401).json({
-      success: false,
-      message: 'No token provided',
-    });
-  }
-
-  const token = sanitizeToken(authHeader.substring(7));
-
-  if (!token) {
-    return res.status(401).json({
-      success: false,
-      message: 'Invalid token format',
-    });
-  }
-
-  try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    req.userId = decoded.id;
-    next();
-  } catch (error) {
-    return res.status(401).json({
-      success: false,
-      message: 'Invalid or expired token',
-    });
-  }
-};
-
-export const generateToken = (userId) => {
-  return jwt.sign({ id: userId }, process.env.JWT_SECRET, {
-    expiresIn: '7d',
+export function setSession(res, user) {
+  const token = jwt.sign({ id: user.id, version: user.tokenVersion }, process.env.JWT_SECRET, {
+    expiresIn: '1d',
+    algorithm: 'HS256',
   });
-};
+  res.cookie(cookieName, token, { ...cookieOptions, maxAge: 86400000 });
+}
+export function clearSession(res) {
+  res.clearCookie(cookieName, cookieOptions);
+}
+export async function verifyToken(req, res, next) {
+  let payload;
+  try {
+    const token = req.cookies[cookieName];
+    payload = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ['HS256'] });
+  } catch {
+    throw new AppError('Please sign in.', 401);
+  }
+  const user = await User.findByPk(payload.id);
+  if (!user || user.tokenVersion !== payload.version) throw new AppError('Please sign in.', 401);
+  req.user = user;
+  req.userId = user.id;
+  next();
+}
+
+export function uuid(value) {
+  if (
+    typeof value !== 'string' ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
+  )
+    throw new AppError('Invalid ID.');
+  return value;
+}
+export async function membership(userId, organizationId, roles) {
+  const member = await OrganizationMember.findOne({
+    where: { userId, organizationId: uuid(organizationId) },
+  });
+  if (!member || (roles && !roles.includes(member.role)))
+    throw new AppError('You do not have access to this workspace or action.', 403);
+  return member;
+}
+export const managers = ['owner', 'admin'];
+export const publishers = [...managers, 'publisher'];

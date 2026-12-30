@@ -1,80 +1,114 @@
-import { useEffect, useState } from 'react';
-import { Routes, Route, Navigate } from 'react-router-dom';
+import { useCallback, useEffect, useState } from 'react';
+import { Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { useDispatch, useSelector } from 'react-redux';
-import { initializeAuth } from './redux/thunks/authThunks';
-import Layout from './components/layout/Layout';
-import LoadingScreen from './components/common/LoadingScreen';
-import Login from './pages/auth/Login';
-import Register from './pages/auth/Register';
+import { io } from 'socket.io-client';
+import api from './api/axios';
+import { setUser } from './redux/store';
+import { Loading, ErrorState } from './components/Common';
+import Auth from './pages/Auth';
+import Layout from './components/Layout';
 import Dashboard from './pages/Dashboard';
-import OrganizationPage from './pages/OrganizationPage';
-import JoinOrganization from './pages/JoinOrganization';
-import CreateOrganization from './pages/CreateOrganization';
-import UserProfile from './pages/UserProfile';
-import NotFound from './pages/NotFound';
-import ProtectedRoute from './components/auth/ProtectedRoute';
+import Workspace from './pages/Workspace';
+import { Saved, Calendar, Notifications, Profile, JoinLink } from './pages/Personal';
 
-function App() {
-  const [loading, setLoading] = useState(true);
-  const [initError, setInitError] = useState(null);
+export default function App() {
+  const user = useSelector((state) => state.auth.user);
   const dispatch = useDispatch();
-  const { isAuthenticated } = useSelector(state => state.auth);
-
-  useEffect(() => {
-    const init = async () => {
-      try {
-        dispatch(initializeAuth());
-        setTimeout(() => setLoading(false), 500);
-      } catch (error) {
-        console.error('App initialization error:', error);
-        setInitError(error.message || 'Failed to initialize app');
-        setLoading(false);
-      }
-    };
-
-    init();
+  const location = useLocation();
+  const [loading, setLoading] = useState(true);
+  const [initError, setInitError] = useState('');
+  const [organizations, setOrganizations] = useState([]);
+  const [unread, setUnread] = useState(0);
+  const [tick, setTick] = useState(0);
+  const initialize = useCallback(async () => {
+    setLoading(true);
+    setInitError('');
+    try {
+      const { data } = await api.get('/auth/profile');
+      dispatch(setUser(data.data));
+    } catch (error) {
+      if (error.response?.status !== 401) setInitError('Could not reach the server.');
+    } finally {
+      setLoading(false);
+    }
   }, [dispatch]);
-
-  if (initError) {
+  useEffect(() => {
+    initialize();
+  }, [initialize]);
+  const reload = useCallback(async () => {
+    if (!user) return;
+    try {
+      const [org, notifications] = await Promise.all([api.get('/organizations'), api.get('/notifications')]);
+      setOrganizations(org.data.data);
+      setUnread(notifications.data.unread);
+    } catch (error) {
+      if (error.response?.status === 401) dispatch(setUser(null));
+    }
+  }, [user, dispatch]);
+  useEffect(() => {
+    if (!user) {
+      setOrganizations([]);
+      setUnread(0);
+      return;
+    }
+    const refresh = () => {
+      reload();
+      setTick((value) => value + 1);
+    };
+    const socket = io({ withCredentials: true });
+    socket.on('refresh', refresh);
+    socket.on('connect', refresh);
+    const interval = setInterval(refresh, 30000);
+    const interceptor = api.interceptors.response.use(
+      (response) => response,
+      (error) => {
+        if (error.response?.status === 401 && !error.config?.url?.includes('/auth/login'))
+          dispatch(setUser(null));
+        return Promise.reject(error);
+      }
+    );
+    refresh();
+    return () => {
+      socket.disconnect();
+      clearInterval(interval);
+      api.interceptors.response.eject(interceptor);
+    };
+  }, [user, reload, dispatch]);
+  if (loading) return <Loading />;
+  if (initError)
     return (
-      <div className="flex items-center justify-center min-h-screen bg-gray-50">
-        <div className="text-center">
-          <h1 className="text-2xl font-bold text-gray-900 mb-4">Unable to Start App</h1>
-          <p className="text-gray-600 mb-4">{initError}</p>
-          <button
-            onClick={() => window.location.reload()}
-            className="bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded"
-          >
-            Try Again
-          </button>
-        </div>
+      <div className="mx-auto max-w-md p-8">
+        <ErrorState message={initError} retry={initialize} />
       </div>
     );
-  }
-
-  if (loading) {
-    return <LoadingScreen />;
-  }
-
+  if (!user)
+    return (
+      <Routes>
+        <Route path="/login" element={<Auth />} />
+        <Route path="/register" element={<Auth register />} />
+        <Route path="*" element={<Navigate to="/login" state={{ from: location.pathname }} replace />} />
+      </Routes>
+    );
+  const from = location.state?.from;
+  const destination =
+    typeof from === 'string' && /^\/(?![\/\\])/.test(from) && !['/login', '/register'].includes(from)
+      ? from
+      : '/';
   return (
     <Routes>
-      <Route path="/login" element={isAuthenticated ? <Navigate to="/dashboard" /> : <Login />} />
-      <Route path="/register" element={isAuthenticated ? <Navigate to="/dashboard" /> : <Register />} />
-      
-      <Route element={<ProtectedRoute />}>
-        <Route element={<Layout />}>
-          <Route path="/dashboard" element={<Dashboard />} />
-          <Route path="/organization/:id" element={<OrganizationPage />} />
-          <Route path="/join/:inviteCode" element={<JoinOrganization />} />
-          <Route path="/create-organization" element={<CreateOrganization />} />
-          <Route path="/profile" element={<UserProfile />} />
-        </Route>
+      <Route path="/login" element={<Navigate to={destination} replace />} />
+      <Route path="/register" element={<Navigate to={destination} replace />} />
+      <Route element={<Layout organizations={organizations} reload={reload} tick={tick} unread={unread} />}>
+        <Route index element={<Dashboard />} />
+        <Route path="/dashboard" element={<Navigate to="/" replace />} />
+        <Route path="/organization/:id" element={<Workspace />} />
+        <Route path="/saved" element={<Saved />} />
+        <Route path="/calendar" element={<Calendar />} />
+        <Route path="/notifications" element={<Notifications />} />
+        <Route path="/profile" element={<Profile />} />
+        <Route path="/join/:inviteCode" element={<JoinLink />} />
+        <Route path="*" element={<Navigate to="/" replace />} />
       </Route>
-
-      <Route path="/" element={<Navigate to="/login" replace />} />
-      <Route path="*" element={<NotFound />} />
     </Routes>
   );
 }
-
-export default App;
